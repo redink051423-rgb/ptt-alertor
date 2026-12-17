@@ -214,6 +214,7 @@ func (s *DB) GetBoardSubscribers(board string) ([]models.Subscription, error) {
 }
 
 func (s *DB) IsArticleSeen(board, articleID string) (bool, error) {
+	board = strings.ToLower(strings.TrimSpace(board))
 	query := `SELECT EXISTS(SELECT 1 FROM articles_seen WHERE board = $1 AND article_id = $2);`
 	var exists bool
 	err := s.db.QueryRow(query, board, articleID).Scan(&exists)
@@ -221,6 +222,7 @@ func (s *DB) IsArticleSeen(board, articleID string) (bool, error) {
 }
 
 func (s *DB) GetArticlePushSum(board, articleID string) (int, bool, error) {
+	board = strings.ToLower(strings.TrimSpace(board))
 	query := `SELECT push_sum FROM articles_seen WHERE board = $1 AND article_id = $2;`
 	var pushSum int
 	err := s.db.QueryRow(query, board, articleID).Scan(&pushSum)
@@ -234,6 +236,7 @@ func (s *DB) GetArticlePushSum(board, articleID string) (int, bool, error) {
 }
 
 func (s *DB) RecordArticleSeen(board, articleID, title, author string, pushSum int) error {
+	board = strings.ToLower(strings.TrimSpace(board))
 	query := `
 	INSERT INTO articles_seen (board, article_id, title, author, push_sum, created_at)
 	VALUES ($1, $2, $3, $4, $5, NOW())
@@ -242,6 +245,44 @@ func (s *DB) RecordArticleSeen(board, articleID, title, author string, pushSum i
 	`
 	_, err := s.db.Exec(query, board, articleID, title, author, pushSum)
 	return err
+}
+
+// ClaimNewArticle atomically inserts a newly seen article and returns true only if this call inserted it.
+func (s *DB) ClaimNewArticle(board, articleID, title, author string, pushSum int) (bool, error) {
+	board = strings.ToLower(strings.TrimSpace(board))
+	query := `
+	INSERT INTO articles_seen (board, article_id, title, author, push_sum, created_at)
+	VALUES ($1, $2, $3, $4, $5, NOW())
+	ON CONFLICT (board, article_id) DO NOTHING;
+	`
+	res, err := s.db.Exec(query, board, articleID, title, author, pushSum)
+	if err != nil {
+		return false, err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return rows > 0, nil
+}
+
+// UpdateArticlePushSumIfHigher atomically updates push_sum only when the new value is strictly higher.
+func (s *DB) UpdateArticlePushSumIfHigher(board, articleID string, newPushSum int) (bool, error) {
+	board = strings.ToLower(strings.TrimSpace(board))
+	query := `
+	UPDATE articles_seen
+	SET push_sum = $3
+	WHERE board = $1 AND article_id = $2 AND push_sum < $3;
+	`
+	res, err := s.db.Exec(query, board, articleID, newPushSum)
+	if err != nil {
+		return false, err
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return rows > 0, nil
 }
 
 func (s *DB) CleanOldArticles(days int) error {

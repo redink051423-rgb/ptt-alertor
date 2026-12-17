@@ -16,11 +16,13 @@ import (
 )
 
 type Engine struct {
-	db               *storage.DB
-	crawler          *crawler.Crawler
-	bot              *bot.LineBot
-	checkInterval    time.Duration
-	cleanupInterval  time.Duration
+	db              *storage.DB
+	crawler         *crawler.Crawler
+	bot             *bot.LineBot
+	checkInterval   time.Duration
+	cleanupInterval time.Duration
+	seenMu          sync.RWMutex
+	seenCache       map[string]time.Time
 }
 
 func NewEngine(db *storage.DB, c *crawler.Crawler, b *bot.LineBot, checkIntervalSec, cleanupIntervalHr int) *Engine {
@@ -30,6 +32,7 @@ func NewEngine(db *storage.DB, c *crawler.Crawler, b *bot.LineBot, checkInterval
 		bot:             b,
 		checkInterval:   time.Duration(checkIntervalSec) * time.Second,
 		cleanupInterval: time.Duration(cleanupIntervalHr) * time.Hour,
+		seenCache:       make(map[string]time.Time),
 	}
 }
 
@@ -67,10 +70,11 @@ func (e *Engine) runCleanupLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			log.Println("Running daily article cleanup (retention: 7 days)...")
-			if err := e.db.CleanOldArticles(7); err != nil {
+			log.Println("Running daily article cleanup (retention: 30 days)...")
+			if err := e.db.CleanOldArticles(30); err != nil {
 				log.Printf("CleanOldArticles error: %v", err)
 			}
+			e.pruneSeenCache(48 * time.Hour)
 		}
 	}
 }
@@ -114,8 +118,59 @@ type userSubGroup struct {
 	Excludes []string
 }
 
+func (e *Engine) seenCacheKey(board, articleID string) string {
+	return strings.ToLower(strings.TrimSpace(board)) + ":" + articleID
+}
+
+func (e *Engine) isSeenInMemory(board, articleID string) bool {
+	key := e.seenCacheKey(board, articleID)
+	e.seenMu.RLock()
+	_, ok := e.seenCache[key]
+	e.seenMu.RUnlock()
+	return ok
+}
+
+func (e *Engine) markSeenInMemory(board, articleID string) {
+	key := e.seenCacheKey(board, articleID)
+	e.seenMu.Lock()
+	e.seenCache[key] = time.Now()
+	e.seenMu.Unlock()
+}
+
+func (e *Engine) pruneSeenCache(maxAge time.Duration) {
+	cutoff := time.Now().Add(-maxAge)
+	e.seenMu.Lock()
+	for k, ts := range e.seenCache {
+		if ts.Before(cutoff) {
+			delete(e.seenCache, k)
+		}
+	}
+	e.seenMu.Unlock()
+}
+
+func parseArticleTimestamp(articleID string) (time.Time, bool) {
+	parts := strings.Split(articleID, ".")
+	if len(parts) < 2 || parts[0] != "M" {
+		return time.Time{}, false
+	}
+	ts, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || ts <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(ts, 0), true
+}
+
+func isArticleTooOld(articleID string, maxAge time.Duration) bool {
+	ts, ok := parseArticleTimestamp(articleID)
+	if !ok {
+		return false
+	}
+	return time.Since(ts) > maxAge
+}
+
 func (e *Engine) checkBoard(board string) {
-	subs, err := e.db.GetBoardSubscribers(board)
+	boardLower := strings.ToLower(strings.TrimSpace(board))
+	subs, err := e.db.GetBoardSubscribers(boardLower)
 	if err != nil || len(subs) == 0 {
 		return
 	}
@@ -161,8 +216,9 @@ func (e *Engine) checkBoard(board string) {
 			continue
 		}
 
-		oldPushSum, seen, err := e.db.GetArticlePushSum(board, article.ID)
+		oldPushSum, seen, err := e.db.GetArticlePushSum(boardLower, article.ID)
 		if err != nil {
+			log.Printf("GetArticlePushSum error for %s/%s: %v", boardLower, article.ID, err)
 			continue
 		}
 
@@ -170,6 +226,24 @@ func (e *Engine) checkBoard(board string) {
 		authorLower := strings.ToLower(article.Author)
 
 		if !seen {
+			if e.isSeenInMemory(boardLower, article.ID) {
+				continue
+			}
+
+			claimed, err := e.db.ClaimNewArticle(boardLower, article.ID, article.Title, article.Author, article.PushSum)
+			if err != nil {
+				log.Printf("ClaimNewArticle error for %s/%s: %v", boardLower, article.ID, err)
+				continue
+			}
+			e.markSeenInMemory(boardLower, article.ID)
+			if !claimed {
+				continue
+			}
+
+			if isArticleTooOld(article.ID, 24*time.Hour) {
+				continue
+			}
+
 			// Brand new article detected
 			for lineID, ur := range userRules {
 				// 1. Negative keyword filter
@@ -224,32 +298,42 @@ func (e *Engine) checkBoard(board string) {
 					})
 				}
 			}
-			_ = e.db.RecordArticleSeen(board, article.ID, article.Title, article.Author, article.PushSum)
-		} else if article.PushSum > oldPushSum {
-			// Existing article with higher push count
-			for lineID, ur := range userRules {
-				excluded := false
-				for _, ex := range ur.Excludes {
-					if strings.Contains(titleLower, strings.ToLower(ex)) {
-						excluded = true
-						break
-					}
+		} else {
+			e.markSeenInMemory(boardLower, article.ID)
+			if article.PushSum > oldPushSum {
+				updated, err := e.db.UpdateArticlePushSumIfHigher(boardLower, article.ID, article.PushSum)
+				if err != nil {
+					log.Printf("UpdateArticlePushSumIfHigher error for %s/%s: %v", boardLower, article.ID, err)
+					continue
 				}
-				if excluded {
+				if !updated {
 					continue
 				}
 
-				for _, th := range ur.PushSums {
-					if oldPushSum < th && article.PushSum >= th {
-						userAlerts[lineID] = append(userAlerts[lineID], matchedAlert{
-							Reason:  fmt.Sprintf("推文數達標【%d】", th),
-							Article: article,
-						})
-						break
+				// Existing article with higher push count
+				for lineID, ur := range userRules {
+					excluded := false
+					for _, ex := range ur.Excludes {
+						if strings.Contains(titleLower, strings.ToLower(ex)) {
+							excluded = true
+							break
+						}
+					}
+					if excluded {
+						continue
+					}
+
+					for _, th := range ur.PushSums {
+						if oldPushSum < th && article.PushSum >= th {
+							userAlerts[lineID] = append(userAlerts[lineID], matchedAlert{
+								Reason:  fmt.Sprintf("推文數達標【%d】", th),
+								Article: article,
+							})
+							break
+						}
 					}
 				}
 			}
-			_ = e.db.RecordArticleSeen(board, article.ID, article.Title, article.Author, article.PushSum)
 		}
 	}
 
